@@ -70,23 +70,8 @@ function ModeCard({
   );
 }
 
-export function ContractsModes({ showFahmy }: { showFahmy: boolean }) {
+export function ContractsModes() {
   const [mode, setMode] = React.useState<Mode | null>(null);
-
-  // Restricted users only have the normal tool — skip the chooser entirely.
-  if (!showFahmy) {
-    return (
-      <div className="space-y-5">
-        <div className="border-b pb-3">
-          <h1 className="text-2xl font-bold tracking-tight">
-            {MODES.normal.heading}
-          </h1>
-          <p className="text-sm text-muted-foreground">{MODES.normal.desc}</p>
-        </div>
-        <ContractsClient />
-      </div>
-    );
-  }
 
   if (mode === null) {
     return (
