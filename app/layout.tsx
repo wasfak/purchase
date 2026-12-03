@@ -9,6 +9,7 @@ import "./globals.css";
 import { ClerkProvider } from "@clerk/nextjs";
 import {
   canUseInspire,
+  canUseOrdersReview,
   canViewDashboard,
   hasFullAccess,
   isOrdersReviewOnly,
@@ -52,6 +53,9 @@ export default async function RootLayout({
   const ordersReviewOnly = !fullAccess && (await isOrdersReviewOnly());
   // Limited users on the Inspire allow-list also get the Inspire tab.
   const inspireOnly = !fullAccess && !ordersReviewOnly && (await canUseInspire());
+  // Limited users on the Orders Review extra allow-list also get that tab.
+  const ordersReviewExtra =
+    !fullAccess && !ordersReviewOnly && (await canUseOrdersReview());
   const navItems: NavItem[] = ordersReviewOnly
     ? [
         {
@@ -133,6 +137,16 @@ export default async function RootLayout({
         },
         ...(inspireOnly
           ? [{ value: "inspire", label: "Inspire", href: "/inspire", icon: "inspire" } as NavItem]
+          : []),
+        ...(ordersReviewExtra
+          ? [
+              {
+                value: "orders-review",
+                label: "مراجعة اوردرات",
+                href: "/orders-review",
+                icon: "ordersreview",
+              } as NavItem,
+            ]
           : []),
         { value: "winter", label: "Winter", href: "/winter", icon: "winter" },
       ];

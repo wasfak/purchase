@@ -158,9 +158,22 @@ export async function isOrdersReviewOnly(): Promise<boolean> {
   return !(await hasFullAccess());
 }
 
+// Emails that get the Orders Review page ON TOP OF their normal access (unlike
+// ORDERS_REVIEW_EMAILS, which locks the user to that one page). Extra ones can
+// be added via the ORDERS_REVIEW_EXTRA_EMAILS env var (comma-separated).
+const ORDERS_REVIEW_EXTRA_EMAILS = [
+  "wafaaelshouratarshouby@gmail.com",
+  ...(process.env.ORDERS_REVIEW_EXTRA_EMAILS ?? "")
+    .split(",")
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean),
+];
+
 /** Whether the signed-in user may open the Orders Review page. */
 export async function canUseOrdersReview(): Promise<boolean> {
-  return (await hasFullAccess()) || (await isOrdersReviewOnly());
+  if ((await hasFullAccess()) || (await isOrdersReviewOnly())) return true;
+  const email = await currentUserEmail();
+  return !!email && ORDERS_REVIEW_EXTRA_EMAILS.includes(email.toLowerCase());
 }
 
 /**
