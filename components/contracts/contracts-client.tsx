@@ -979,9 +979,10 @@ export function ContractsClient({
         for (const row of rows) parsed.push(row);
         names.push(file.name);
       }
-      // Adding files starts a fresh, unsaved result.
-      setPurchaseRows((prev) => [...prev, ...parsed]);
-      setPurchaseFiles((prev) => [...prev, ...names]);
+      // A new upload REPLACES the previous purchase files (files picked
+      // together in one go still combine) — starts a fresh, unsaved result.
+      setPurchaseRows(parsed);
+      setPurchaseFiles(names);
       setCurrentId(null);
       setSavedInfo(null);
       setSavedLive(false);
@@ -998,6 +999,29 @@ export function ContractsClient({
       setBusy(false);
     }
   }, []);
+
+  // Drop one uploaded purchase file and its lines (rows carry their file name
+  // in the ملف المصدر column). Leaves an unsaved result, like a new upload.
+  const removePurchaseFile = React.useCallback(
+    (index: number) => {
+      const name = purchaseFiles[index];
+      if (name === undefined) return;
+      const rest = purchaseFiles.filter((_, i) => i !== index);
+      // Same name uploaded twice → its lines can't be told apart; keep them
+      // until the last copy is removed.
+      if (!rest.includes(name)) {
+        setPurchaseRows((prev) =>
+          prev.filter((r) => r[CONTRACT_COLUMNS.source] !== name),
+        );
+      }
+      setPurchaseFiles(rest);
+      setCurrentId(null);
+      setSavedInfo(null);
+      setSavedLive(false);
+      toast.success(`Removed ${name}`);
+    },
+    [purchaseFiles],
+  );
 
   const addSalesFiles = React.useCallback(async (files: File[]) => {
     const htmls = files.filter(isHtml);
@@ -1351,6 +1375,11 @@ export function ContractsClient({
             Click or drag one or more .htm / .html files
           </p>
           {purchaseFiles.length > 0 && (
+            <p className="text-xs text-amber-600 dark:text-amber-400" dir="rtl">
+              رفع ملف جديد هيستبدل الملفات الحالية
+            </p>
+          )}
+          {purchaseFiles.length > 0 && (
             <div className="flex w-full flex-col items-center gap-2">
               <p className="text-xs text-muted-foreground">
                 {purchaseFiles.length} file
@@ -1364,9 +1393,21 @@ export function ContractsClient({
                 {purchaseFiles.map((n, i) => (
                   <li
                     key={`${n}-${i}`}
-                    className="truncate rounded-md bg-muted px-3 py-1.5 text-base font-medium text-foreground"
+                    className="flex items-center gap-2 rounded-md bg-muted px-3 py-1.5 text-base font-medium text-foreground"
                   >
-                    {n}
+                    <span className="min-w-0 flex-1 truncate">{n}</span>
+                    <button
+                      type="button"
+                      title={`Remove ${n}`}
+                      aria-label={`Remove ${n}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removePurchaseFile(i);
+                      }}
+                      className="shrink-0 rounded p-0.5 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
+                    >
+                      <X className="size-4" />
+                    </button>
                   </li>
                 ))}
               </ul>
