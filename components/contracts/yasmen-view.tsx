@@ -42,6 +42,30 @@ const inQuarter = (r: PurchaseRow, quarter: Quarter) => {
   return dm !== null && Math.ceil(Number(dm[1]) / 3) - 1 === quarter;
 };
 
+// Received quantity (كمية الوارد) per code, per supplier, for one quarter.
+const buildReceipts = (rows: PurchaseRow[], quarter: Quarter) => {
+  const map = new Map<string, Map<string, number>>();
+  for (const r of rows) {
+    const code = r[CONTRACT_COLUMNS.code];
+    const supplier = (r[CONTRACT_COLUMNS.supplier] ?? "").trim();
+    if (!code || !supplier) continue;
+    // Ignore bonus/free lines (بونص — أساسي = 100%) so their quantity doesn't
+    // inflate the summed كمية الوارد.
+    if (num(r[CONTRACT_COLUMNS.basic]) === 100) continue;
+    if (!inQuarter(r, quarter)) continue;
+    let bySupplier = map.get(code);
+    if (!bySupplier) {
+      bySupplier = new Map();
+      map.set(code, bySupplier);
+    }
+    bySupplier.set(
+      supplier,
+      (bySupplier.get(supplier) ?? 0) + num(r[CONTRACT_COLUMNS.qty]),
+    );
+  }
+  return map;
+};
+
 // State behind the code picker and the image-shaped distributor value sheet.
 // The user multi-clicks the codes to include, fills a quantity per distributor,
 // and the sheet totals each item's quantity, multiplies by سعر الصيدلي, and
@@ -90,28 +114,10 @@ export function useYasmen(rows: PurchaseRow[]) {
   // Received quantity (كمية الوارد) per code, per supplier — summed across the
   // item's purchase lines that fall in the selected quarter. Used to pre-fill
   // the distributor cells so a code with multiple buys shows its quantities.
-  const receiptsByCode = React.useMemo(() => {
-    const map = new Map<string, Map<string, number>>();
-    for (const r of rows) {
-      const code = r[CONTRACT_COLUMNS.code];
-      const supplier = (r[CONTRACT_COLUMNS.supplier] ?? "").trim();
-      if (!code || !supplier) continue;
-      // Ignore bonus/free lines (بونص — أساسي = 100%) so their quantity doesn't
-      // inflate the summed كمية الوارد.
-      if (num(r[CONTRACT_COLUMNS.basic]) === 100) continue;
-      if (!inQuarter(r, quarter)) continue;
-      let bySupplier = map.get(code);
-      if (!bySupplier) {
-        bySupplier = new Map();
-        map.set(code, bySupplier);
-      }
-      bySupplier.set(
-        supplier,
-        (bySupplier.get(supplier) ?? 0) + num(r[CONTRACT_COLUMNS.qty]),
-      );
-    }
-    return map;
-  }, [rows, quarter]);
+  const receiptsByCode = React.useMemo(
+    () => buildReceipts(rows, quarter),
+    [rows, quarter],
+  );
 
   // Distributor columns = every supplier in the rows, which the Contracts page
   // has already filtered (id = name so cell data stays stable when it changes).
@@ -275,41 +281,74 @@ export function useYasmen(rows: PurchaseRow[]) {
     }
     try {
       const XLSX = await import("xlsx");
-      const data = selected.map((code) => {
-        const info = infoByCode.get(code);
-        const row: Record<string, string | number> = {
-          الكود: code,
-          الصنف: info?.product || "",
+      // One sheet per period: all quarters first, then Q1..Q4 (empty quarters
+      // skipped). The period currently on screen keeps the user's manual cell
+      // edits; the others use the file's quantities. سعر الصيدلي overrides
+      // apply to every sheet.
+      const buildSheet = (q: Quarter) => {
+        const receipts = buildReceipts(rows, q);
+        const cell = (code: string, colId: string) =>
+          q === quarter
+            ? num(cellValue(code, colId))
+            : (receipts.get(code)?.get(colId) ?? 0);
+        let total = 0;
+        let anyQty = false;
+        const data = selected.map((code) => {
+          const info = infoByCode.get(code);
+          const row: Record<string, string | number> = {
+            الكود: code,
+            الصنف: info?.product || "",
+          };
+          let qty = 0;
+          for (const col of columns) {
+            const v = cell(code, col.id);
+            row[col.name] = v;
+            qty += v;
+          }
+          if (qty) anyQty = true;
+          const price = priceOf(code);
+          row["اجمالي الكمية"] = qty;
+          row["سعر الصيدلي"] = price;
+          row["اجمالي القيمة"] = qty * price;
+          total += qty * price;
+          return row;
+        });
+        // Grand-total row.
+        const totalRow: Record<string, string | number> = {
+          الكود: "",
+          الصنف: "اجمالي قيمة المسحوبات من الاصناف",
         };
-        for (const col of columns) row[col.name] = num(cellValue(code, col.id));
-        row["اجمالي الكمية"] = qtyOf(code);
-        row["سعر الصيدلي"] = priceOf(code);
-        row["اجمالي القيمة"] = valueOf(code);
-        return row;
-      });
-      // Grand-total row.
-      const totalRow: Record<string, string | number> = {
-        الكود: "",
-        الصنف: "اجمالي قيمة المسحوبات من الاصناف",
-      };
-      for (const col of columns) totalRow[col.name] = "";
-      totalRow["اجمالي الكمية"] = "";
-      totalRow["سعر الصيدلي"] = "";
-      totalRow["اجمالي القيمة"] = grandTotal;
-      data.push(totalRow);
+        for (const col of columns) totalRow[col.name] = "";
+        totalRow["اجمالي الكمية"] = "";
+        totalRow["سعر الصيدلي"] = "";
+        totalRow["اجمالي القيمة"] = total;
+        data.push(totalRow);
 
-      const ws = XLSX.utils.json_to_sheet(data);
-      ws["!cols"] = Object.keys(data[0]).map((key) => {
-        const width = data.reduce(
-          (m, r) => Math.max(m, String(r[key] ?? "").length),
-          key.length,
-        );
-        return { wch: Math.min(Math.max(width + 2, 8), 48) };
-      });
+        const ws = XLSX.utils.json_to_sheet(data);
+        ws["!cols"] = Object.keys(data[0]).map((key) => {
+          const width = data.reduce(
+            (m, r) => Math.max(m, String(r[key] ?? "").length),
+            key.length,
+          );
+          return { wch: Math.min(Math.max(width + 2, 8), 48) };
+        });
+        return { ws, anyQty };
+      };
+
       const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, "المسحوبات");
-      const q = quarter === "all" ? "all" : `Q${quarter + 1}`;
-      XLSX.writeFile(wb, `yasmen-${q}.xlsx`);
+      const periods: [Quarter, string][] = [
+        ["all", "الكل"],
+        [0, "Q1"],
+        [1, "Q2"],
+        [2, "Q3"],
+        [3, "Q4"],
+      ];
+      for (const [q, name] of periods) {
+        const { ws, anyQty } = buildSheet(q);
+        if (q !== "all" && !anyQty) continue;
+        XLSX.utils.book_append_sheet(wb, ws, name);
+      }
+      XLSX.writeFile(wb, "yasmen.xlsx");
     } catch {
       toast.error("تعذّر تصدير الملف");
     }
