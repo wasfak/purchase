@@ -66,6 +66,51 @@ const buildReceipts = (rows: PurchaseRow[], quarter: Quarter) => {
   return map;
 };
 
+// سعر الصيدلي of one purchase line: سعر الوحدة شامل الضريبة minus ض مبيعات
+// الوحدة (no tax), with the إضافي and خاص percent discounts — already baked into
+// the report's price — peeled back so only أساسي remains. 0 = unpriced line.
+const pharmPrice = (r: PurchaseRow): number => {
+  const incTax = num(r[CONTRACT_COLUMNS.priceIncTax]);
+  if (incTax <= 0) return 0;
+  return undiscount(
+    undiscount(
+      incTax - num(r[CONTRACT_COLUMNS.salesTax]),
+      num(r[CONTRACT_COLUMNS.extra]),
+    ),
+    num(r[CONTRACT_COLUMNS.special]),
+  );
+};
+
+// Value per code for one quarter, each line priced at its own سعر الصيدلي
+// (same lines as buildReceipts). Unpriced lines fall back to `fallback(code)`.
+const buildValues = (
+  rows: PurchaseRow[],
+  quarter: Quarter,
+  fallback: (code: string) => number,
+) => {
+  const map = new Map<string, number>();
+  for (const r of rows) {
+    const code = r[CONTRACT_COLUMNS.code];
+    const supplier = (r[CONTRACT_COLUMNS.supplier] ?? "").trim();
+    if (!code || !supplier) continue;
+    if (num(r[CONTRACT_COLUMNS.basic]) === 100) continue;
+    if (!inQuarter(r, quarter)) continue;
+    const price = pharmPrice(r) || fallback(code);
+    map.set(code, (map.get(code) ?? 0) + num(r[CONTRACT_COLUMNS.qty]) * price);
+  }
+  return map;
+};
+
+// Total received quantity of a code across its suppliers.
+const receiptQty = (
+  receipts: Map<string, Map<string, number>>,
+  code: string,
+) => {
+  let q = 0;
+  for (const v of receipts.get(code)?.values() ?? []) q += v;
+  return q;
+};
+
 // State behind the code picker and the image-shaped distributor value sheet.
 // The user multi-clicks the codes to include, fills a quantity per distributor,
 // and the sheet totals each item's quantity, multiplies by سعر الصيدلي, and
@@ -79,28 +124,17 @@ export function useYasmen(
   rows: PurchaseRow[],
   ignored: ReadonlySet<string> = NO_CODES,
 ) {
-  // One catalog entry per code, with a representative سعر الصيدلي taken from the
-  // item's سعر الوحدة شامل الضريبة minus ض مبيعات الوحدة, i.e. without tax
-  // (last priced line seen wins). The report's
-  // price already has the إضافي (extra) and خاص (special) discounts deducted,
-  // but سعر الصيدلي must ignore both — only the أساسي discount should affect it.
-  // So we un-apply them: price ÷ (1 − إضافي%) ÷ (1 − خاص%).
+  // One catalog entry per code. Its price (سعر الصيدلي of the last priced line
+  // seen, see pharmPrice) is only a fallback for unpriced lines / codes with no
+  // quantity — the sheet values every line at its own price (buildValues).
   const catalog = React.useMemo<CodeInfo[]>(() => {
     const map = new Map<string, CodeInfo>();
     for (const r of rows) {
       const code = r[CONTRACT_COLUMNS.code];
       if (!code) continue;
-      const incTax = num(r[CONTRACT_COLUMNS.priceIncTax]);
       // Skip bonus/zero-price lines so they don't clobber the real price.
-      if (incTax <= 0) continue;
-      // سعر الصيدلي is shown without tax: take off the unit sales tax first.
-      const exTax = incTax - num(r[CONTRACT_COLUMNS.salesTax]);
-      // إضافي and خاص are percent discounts already baked into the price; peel
-      // them back off so only أساسي remains in سعر الصيدلي.
-      const price = undiscount(
-        undiscount(exTax, num(r[CONTRACT_COLUMNS.extra])),
-        num(r[CONTRACT_COLUMNS.special]),
-      );
+      const price = pharmPrice(r);
+      if (price <= 0) continue;
       map.set(code, {
         code,
         product: r[CONTRACT_COLUMNS.product] || "",
@@ -127,6 +161,13 @@ export function useYasmen(
   const receiptsByCode = React.useMemo(
     () => buildReceipts(rows, quarter),
     [rows, quarter],
+  );
+
+  // Value per code in the selected quarter, every line at its own سعر الصيدلي —
+  // so the file's line order and price changes over the year don't matter.
+  const valuesByCode = React.useMemo(
+    () => buildValues(rows, quarter, (c) => infoByCode.get(c)?.price ?? 0),
+    [rows, quarter, infoByCode],
   );
 
   // Distributor columns = every supplier in the rows, which the Contracts page
@@ -258,11 +299,29 @@ export function useYasmen(
     }));
 
   // Per-code helpers.
-  const priceOf = (code: string): number => {
+  const hasOverride = (code: string) => {
     const ov = priceOverride[code];
-    if (ov !== undefined && ov.trim() !== "") return num(ov);
-    return infoByCode.get(code)?.price ?? 0;
+    return ov !== undefined && ov.trim() !== "";
   };
+  // سعر الصيدلي shown for a code: the user's override, else the file's
+  // quantity-weighted average of its lines' prices (value ÷ quantity).
+  const priceFrom = (
+    code: string,
+    receipts: Map<string, Map<string, number>>,
+    values: Map<string, number>,
+  ): number => {
+    if (hasOverride(code)) return num(priceOverride[code]);
+    const q = receiptQty(receipts, code);
+    return q > 0
+      ? (values.get(code) ?? 0) / q
+      : (infoByCode.get(code)?.price ?? 0);
+  };
+  const priceOf = (code: string): number =>
+    priceFrom(code, receiptsByCode, valuesByCode);
+  // A row the user typed into (a quantity or the price) is valued as
+  // quantity × price; untouched rows keep the exact per-line value.
+  const isEdited = (code: string) =>
+    hasOverride(code) || Object.keys(cells[code] ?? {}).length > 0;
   // Effective cell string for a code/supplier: the user's edit if present,
   // otherwise the received quantity from the data (blank when there is none).
   const cellValue = (code: string, colId: string): string => {
@@ -273,7 +332,10 @@ export function useYasmen(
   };
   const qtyOf = (code: string): number =>
     columns.reduce((s, c) => s + num(cellValue(code, c.id)), 0);
-  const valueOf = (code: string): number => qtyOf(code) * priceOf(code);
+  const valueOf = (code: string): number =>
+    isEdited(code)
+      ? qtyOf(code) * priceOf(code)
+      : (valuesByCode.get(code) ?? 0);
   const isIgnored = (code: string) => ignored.has(code);
 
   const grandTotal = React.useMemo(
@@ -283,7 +345,16 @@ export function useYasmen(
         0,
       ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [selected, columns, cells, priceOverride, infoByCode, receiptsByCode, ignored],
+    [
+      selected,
+      columns,
+      cells,
+      priceOverride,
+      infoByCode,
+      receiptsByCode,
+      valuesByCode,
+      ignored,
+    ],
   );
 
   // Export the value sheet exactly as shown: code, product, one column per
@@ -299,9 +370,14 @@ export function useYasmen(
       // One sheet per period: all quarters first, then Q1..Q4 (empty quarters
       // skipped). The period currently on screen keeps the user's manual cell
       // edits; the others use the file's quantities. سعر الصيدلي overrides
-      // apply to every sheet.
+      // apply to every sheet; otherwise each line is priced on its own.
       const buildSheet = (q: Quarter) => {
         const receipts = buildReceipts(rows, q);
+        const values = buildValues(
+          rows,
+          q,
+          (c) => infoByCode.get(c)?.price ?? 0,
+        );
         const cell = (code: string, colId: string) =>
           q === quarter
             ? num(cellValue(code, colId))
@@ -321,12 +397,20 @@ export function useYasmen(
             qty += v;
           }
           if (qty) anyQty = true;
-          const price = priceOf(code);
+          const onScreen = q === quarter;
+          const price = onScreen
+            ? priceOf(code)
+            : priceFrom(code, receipts, values);
+          const value = onScreen
+            ? valueOf(code)
+            : hasOverride(code)
+              ? qty * price
+              : (values.get(code) ?? 0);
           row["اجمالي الكمية"] = qty;
-          row["سعر الصيدلي"] = price;
-          row["اجمالي القيمة"] = qty * price;
+          row["سعر الصيدلي"] = Math.round(price * 100) / 100;
+          row["اجمالي القيمة"] = value;
           row["مستبعد"] = ignored.has(code) ? "نعم" : "";
-          if (!ignored.has(code)) total += qty * price;
+          if (!ignored.has(code)) total += value;
           return row;
         });
         // Grand-total row.
@@ -390,6 +474,7 @@ export function useYasmen(
     setCell,
     cellValue,
     qtyOf,
+    priceOf,
     valueOf,
     isIgnored,
     grandTotal,
@@ -579,6 +664,7 @@ export function YasmenSheet({ yasmen }: { yasmen: Yasmen }) {
     setCell,
     cellValue,
     qtyOf,
+    priceOf,
     valueOf,
     isIgnored,
     grandTotal,
@@ -678,7 +764,7 @@ export function YasmenSheet({ yasmen }: { yasmen: Yasmen }) {
                             priceStr !== undefined
                               ? priceStr
                               : info
-                                ? String(Number(info.price.toFixed(2)))
+                                ? String(Number(priceOf(code).toFixed(2)))
                                 : ""
                           }
                           inputMode="decimal"
@@ -688,7 +774,7 @@ export function YasmenSheet({ yasmen }: { yasmen: Yasmen }) {
                               [code]: e.target.value,
                             }))
                           }
-                          title="سعر الوحدة بدون الضريبة — قابل للتعديل"
+                          title="سعر الصيدلي بدون الضريبة — متوسط أسعار الفواتير (كل فاتورة بسعرها). التعديل يحسب الكمية × السعر"
                           className="h-8 w-full min-w-[4rem] border-0 bg-transparent px-2 text-center text-sm tabular-nums outline-none focus:bg-primary/5 focus:ring-2 focus:ring-inset focus:ring-ring"
                         />
                       </td>
