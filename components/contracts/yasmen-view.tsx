@@ -70,10 +70,18 @@ const buildReceipts = (rows: PurchaseRow[], quarter: Quarter) => {
 // The user multi-clicks the codes to include, fills a quantity per distributor,
 // and the sheet totals each item's quantity, multiplies by سعر الصيدلي, and
 // grand-totals the value. `scopedRows` hands the same picks to the rest of the
-// Contracts page.
-export function useYasmen(rows: PurchaseRow[]) {
+// Contracts page. `ignored` = codes the quarterly table's Ignore toggle removed
+// from the Total buy: they stay in the sheet (struck through) but drop out of
+// its grand total.
+const NO_CODES: ReadonlySet<string> = new Set();
+
+export function useYasmen(
+  rows: PurchaseRow[],
+  ignored: ReadonlySet<string> = NO_CODES,
+) {
   // One catalog entry per code, with a representative سعر الصيدلي taken from the
-  // item's سعر الوحدة شامل الضريبة (last priced line seen wins). The report's
+  // item's سعر الوحدة شامل الضريبة minus ض مبيعات الوحدة, i.e. without tax
+  // (last priced line seen wins). The report's
   // price already has the إضافي (extra) and خاص (special) discounts deducted,
   // but سعر الصيدلي must ignore both — only the أساسي discount should affect it.
   // So we un-apply them: price ÷ (1 − إضافي%) ÷ (1 − خاص%).
@@ -85,10 +93,12 @@ export function useYasmen(rows: PurchaseRow[]) {
       const incTax = num(r[CONTRACT_COLUMNS.priceIncTax]);
       // Skip bonus/zero-price lines so they don't clobber the real price.
       if (incTax <= 0) continue;
-      // إضافي and خاص are percent discounts already baked into incTax; peel them
-      // back off so only أساسي remains in سعر الصيدلي.
+      // سعر الصيدلي is shown without tax: take off the unit sales tax first.
+      const exTax = incTax - num(r[CONTRACT_COLUMNS.salesTax]);
+      // إضافي and خاص are percent discounts already baked into the price; peel
+      // them back off so only أساسي remains in سعر الصيدلي.
       const price = undiscount(
-        undiscount(incTax, num(r[CONTRACT_COLUMNS.extra])),
+        undiscount(exTax, num(r[CONTRACT_COLUMNS.extra])),
         num(r[CONTRACT_COLUMNS.special]),
       );
       map.set(code, {
@@ -264,11 +274,16 @@ export function useYasmen(rows: PurchaseRow[]) {
   const qtyOf = (code: string): number =>
     columns.reduce((s, c) => s + num(cellValue(code, c.id)), 0);
   const valueOf = (code: string): number => qtyOf(code) * priceOf(code);
+  const isIgnored = (code: string) => ignored.has(code);
 
   const grandTotal = React.useMemo(
-    () => selected.reduce((s, code) => s + valueOf(code), 0),
+    () =>
+      selected.reduce(
+        (s, code) => (ignored.has(code) ? s : s + valueOf(code)),
+        0,
+      ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [selected, columns, cells, priceOverride, infoByCode, receiptsByCode],
+    [selected, columns, cells, priceOverride, infoByCode, receiptsByCode, ignored],
   );
 
   // Export the value sheet exactly as shown: code, product, one column per
@@ -310,7 +325,8 @@ export function useYasmen(rows: PurchaseRow[]) {
           row["اجمالي الكمية"] = qty;
           row["سعر الصيدلي"] = price;
           row["اجمالي القيمة"] = qty * price;
-          total += qty * price;
+          row["مستبعد"] = ignored.has(code) ? "نعم" : "";
+          if (!ignored.has(code)) total += qty * price;
           return row;
         });
         // Grand-total row.
@@ -322,6 +338,7 @@ export function useYasmen(rows: PurchaseRow[]) {
         totalRow["اجمالي الكمية"] = "";
         totalRow["سعر الصيدلي"] = "";
         totalRow["اجمالي القيمة"] = total;
+        totalRow["مستبعد"] = "";
         data.push(totalRow);
 
         const ws = XLSX.utils.json_to_sheet(data);
@@ -374,6 +391,7 @@ export function useYasmen(rows: PurchaseRow[]) {
     cellValue,
     qtyOf,
     valueOf,
+    isIgnored,
     grandTotal,
     exportExcel,
   };
@@ -562,6 +580,7 @@ export function YasmenSheet({ yasmen }: { yasmen: Yasmen }) {
     cellValue,
     qtyOf,
     valueOf,
+    isIgnored,
     grandTotal,
     exportExcel,
   } = yasmen;
@@ -622,8 +641,16 @@ export function YasmenSheet({ yasmen }: { yasmen: Yasmen }) {
                   const info = infoByCode.get(code);
                   const qty = qtyOf(code);
                   const priceStr = priceOverride[code];
+                  const off = isIgnored(code);
                   return (
-                    <tr key={code} className="bg-card even:bg-muted/30">
+                    <tr
+                      key={code}
+                      className={cn(
+                        "bg-card even:bg-muted/30",
+                        off && "text-muted-foreground line-through opacity-60",
+                      )}
+                      title={off ? "مستبعد (Ignore) — لا يدخل في الإجمالي" : undefined}
+                    >
                       <td className="px-2 py-1 text-center tabular-nums text-muted-foreground">
                         {code}
                       </td>
@@ -661,7 +688,7 @@ export function YasmenSheet({ yasmen }: { yasmen: Yasmen }) {
                               [code]: e.target.value,
                             }))
                           }
-                          title="سعر الوحدة شامل الضريبة — قابل للتعديل"
+                          title="سعر الوحدة بدون الضريبة — قابل للتعديل"
                           className="h-8 w-full min-w-[4rem] border-0 bg-transparent px-2 text-center text-sm tabular-nums outline-none focus:bg-primary/5 focus:ring-2 focus:ring-inset focus:ring-ring"
                         />
                       </td>

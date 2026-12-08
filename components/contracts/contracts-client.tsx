@@ -843,7 +843,7 @@ export function ContractsClient({
 
   // Code picker + value sheet. Its picked codes and quarter scope the target,
   // slabs, table and charts below.
-  const yasmen = useYasmen(datedRows);
+  const yasmen = useYasmen(datedRows, excludedCodes);
   const scopedRows = yasmen.scopedRows;
 
   const toggleSupplier = (name: string) =>
