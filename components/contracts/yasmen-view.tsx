@@ -101,6 +101,87 @@ const buildValues = (
   return map;
 };
 
+// Hamouda mode: one sheet row per code per distinct سعر الصيدلي (rounded to the
+// piaster), so an item bought at several prices shows each price on its own
+// line instead of one averaged row. Same lines as buildReceipts; rows of a code
+// run oldest price first. A code with no lines keeps one empty row.
+type SplitRow = {
+  key: string;
+  code: string;
+  price: number;
+  bySupplier: Map<string, number>;
+  qty: number;
+  value: number;
+};
+
+const buildSplitRows = (
+  rows: PurchaseRow[],
+  quarter: Quarter,
+  codes: string[],
+  fallback: (code: string) => number,
+): SplitRow[] => {
+  type Group = SplitRow & { first: string };
+  const byCode = new Map<string, Map<string, Group>>();
+  for (const r of rows) {
+    const code = r[CONTRACT_COLUMNS.code];
+    const supplier = (r[CONTRACT_COLUMNS.supplier] ?? "").trim();
+    if (!code || !supplier) continue;
+    if (num(r[CONTRACT_COLUMNS.basic]) === 100) continue;
+    if (!inQuarter(r, quarter)) continue;
+    const price = pharmPrice(r) || fallback(code);
+    const pk = price.toFixed(2);
+    let groups = byCode.get(code);
+    if (!groups) byCode.set(code, (groups = new Map()));
+    let g = groups.get(pk);
+    if (!g) {
+      g = {
+        key: `${code}@${pk}`,
+        code,
+        price,
+        bySupplier: new Map(),
+        qty: 0,
+        value: 0,
+        first: r[CONTRACT_COLUMNS.date] ?? "",
+      };
+      groups.set(pk, g);
+    }
+    const qty = num(r[CONTRACT_COLUMNS.qty]);
+    g.qty += qty;
+    g.value += qty * price;
+    g.bySupplier.set(supplier, (g.bySupplier.get(supplier) ?? 0) + qty);
+    const d = r[CONTRACT_COLUMNS.date] ?? "";
+    if (d && (!g.first || d < g.first)) g.first = d;
+  }
+  const out: SplitRow[] = [];
+  for (const code of codes) {
+    const groups = byCode.get(code);
+    if (!groups || groups.size === 0) {
+      out.push({
+        key: `${code}@`,
+        code,
+        price: fallback(code),
+        bySupplier: new Map(),
+        qty: 0,
+        value: 0,
+      });
+      continue;
+    }
+    for (const g of [...groups.values()].sort((a, b) =>
+      a.first.localeCompare(b.first),
+    )) {
+      out.push({
+        key: g.key,
+        code,
+        price: g.qty !== 0 ? g.value / g.qty : g.price,
+        bySupplier: g.bySupplier,
+        qty: g.qty,
+        value: g.value,
+      });
+    }
+  }
+  return out;
+};
+
 // Total received quantity of a code across its suppliers.
 const receiptQty = (
   receipts: Map<string, Map<string, number>>,
@@ -338,6 +419,28 @@ export function useYasmen(
       : (valuesByCode.get(code) ?? 0);
   const isIgnored = (code: string) => ignored.has(code);
 
+  // Hamouda mode: split each code into one row per سعر الصيدلي. Read-only — it
+  // shows the file's quantities as they are (manual edits stay in the normal
+  // view).
+  const [hamouda, setHamouda] = React.useState(false);
+  const splitRows = React.useMemo(
+    () =>
+      hamouda
+        ? buildSplitRows(
+            rows,
+            quarter,
+            selected,
+            (c) => infoByCode.get(c)?.price ?? 0,
+          )
+        : [],
+    [hamouda, rows, quarter, selected, infoByCode],
+  );
+  const splitTotal = React.useMemo(
+    () =>
+      splitRows.reduce((s, r) => (ignored.has(r.code) ? s : s + r.value), 0),
+    [splitRows, ignored],
+  );
+
   const grandTotal = React.useMemo(
     () =>
       selected.reduce(
@@ -371,7 +474,35 @@ export function useYasmen(
       // skipped). The period currently on screen keeps the user's manual cell
       // edits; the others use the file's quantities. سعر الصيدلي overrides
       // apply to every sheet; otherwise each line is priced on its own.
+      // Hamouda mode exports its split rows (one per code per price).
+      const buildSplitSheet = (q: Quarter) => {
+        const split = buildSplitRows(
+          rows,
+          q,
+          selected,
+          (c) => infoByCode.get(c)?.price ?? 0,
+        );
+        let total = 0;
+        let anyQty = false;
+        const data = split.map((sr) => {
+          const row: Record<string, string | number> = {
+            الكود: sr.code,
+            الصنف: infoByCode.get(sr.code)?.product || "",
+          };
+          for (const col of columns)
+            row[col.name] = sr.bySupplier.get(col.id) ?? 0;
+          if (sr.qty) anyQty = true;
+          row["اجمالي الكمية"] = sr.qty;
+          row["سعر الصيدلي"] = Math.round(sr.price * 100) / 100;
+          row["اجمالي القيمة"] = sr.value;
+          row["مستبعد"] = ignored.has(sr.code) ? "نعم" : "";
+          if (!ignored.has(sr.code)) total += sr.value;
+          return row;
+        });
+        return { data, total, anyQty };
+      };
       const buildSheet = (q: Quarter) => {
+        if (hamouda) return finishSheet(buildSplitSheet(q));
         const receipts = buildReceipts(rows, q);
         const values = buildValues(
           rows,
@@ -413,6 +544,18 @@ export function useYasmen(
           if (!ignored.has(code)) total += value;
           return row;
         });
+        return finishSheet({ data, total, anyQty });
+      };
+      // Grand-total row + column widths.
+      function finishSheet({
+        data,
+        total,
+        anyQty,
+      }: {
+        data: Record<string, string | number>[];
+        total: number;
+        anyQty: boolean;
+      }) {
         // Grand-total row.
         const totalRow: Record<string, string | number> = {
           الكود: "",
@@ -434,7 +577,7 @@ export function useYasmen(
           return { wch: Math.min(Math.max(width + 2, 8), 48) };
         });
         return { ws, anyQty };
-      };
+      }
 
       const wb = XLSX.utils.book_new();
       const periods: [Quarter, string][] = [
@@ -449,7 +592,7 @@ export function useYasmen(
         if (q !== "all" && !anyQty) continue;
         XLSX.utils.book_append_sheet(wb, ws, name);
       }
-      XLSX.writeFile(wb, "yasmen.xlsx");
+      XLSX.writeFile(wb, hamouda ? "yasmen-hamouda.xlsx" : "yasmen.xlsx");
     } catch {
       toast.error("تعذّر تصدير الملف");
     }
@@ -478,6 +621,10 @@ export function useYasmen(
     valueOf,
     isIgnored,
     grandTotal,
+    hamouda,
+    setHamouda,
+    splitRows,
+    splitTotal,
     exportExcel,
   };
 }
@@ -640,7 +787,10 @@ export function YasmenPicker({ yasmen }: { yasmen: Yasmen }) {
                   <span className="w-20 shrink-0 tabular-nums text-muted-foreground">
                     {c.code}
                   </span>
-                  <span className="min-w-0 flex-1 truncate text-left" dir="auto">
+                  <span
+                    className="min-w-0 flex-1 truncate text-left"
+                    dir="auto"
+                  >
                     {c.product || "—"}
                   </span>
                 </label>
@@ -668,6 +818,10 @@ export function YasmenSheet({ yasmen }: { yasmen: Yasmen }) {
     valueOf,
     isIgnored,
     grandTotal,
+    hamouda,
+    setHamouda,
+    splitRows,
+    splitTotal,
     exportExcel,
   } = yasmen;
 
@@ -683,7 +837,15 @@ export function YasmenSheet({ yasmen }: { yasmen: Yasmen }) {
         </div>
       ) : (
         <>
-          <div className="flex justify-end">
+          <div className="flex justify-end gap-2">
+            <Button
+              variant={hamouda ? "default" : "outline"}
+              size="sm"
+              onClick={() => setHamouda((v) => !v)}
+              title="كل كود في سطر لكل سعر صيدلي"
+            >
+              Hamouda mode
+            </Button>
             <Button variant="outline" size="sm" onClick={exportExcel}>
               <Download />
               انقر لتصدير الاكسيل
@@ -723,67 +885,119 @@ export function YasmenSheet({ yasmen }: { yasmen: Yasmen }) {
                 </tr>
               </thead>
               <tbody>
-                {selected.map((code) => {
-                  const info = infoByCode.get(code);
-                  const qty = qtyOf(code);
-                  const priceStr = priceOverride[code];
-                  const off = isIgnored(code);
-                  return (
-                    <tr
-                      key={code}
-                      className={cn(
-                        "bg-card even:bg-muted/30",
-                        off && "text-muted-foreground line-through opacity-60",
-                      )}
-                      title={off ? "مستبعد (Ignore) — لا يدخل في الإجمالي" : undefined}
-                    >
-                      <td className="px-2 py-1 text-center tabular-nums text-muted-foreground">
-                        {code}
-                      </td>
-                      <td className="px-3 py-1 text-start" dir="auto">
-                        {info?.product || "—"}
-                      </td>
-                      {columns.map((col) => (
-                        <td key={col.id} className="p-0 align-middle">
+                {hamouda &&
+                  splitRows.map((sr) => {
+                    const off = isIgnored(sr.code);
+                    return (
+                      <tr
+                        key={sr.key}
+                        className={cn(
+                          "bg-card even:bg-muted/30",
+                          off &&
+                            "text-muted-foreground line-through opacity-60",
+                        )}
+                        title={
+                          off
+                            ? "مستبعد (Ignore) — لا يدخل في الإجمالي"
+                            : undefined
+                        }
+                      >
+                        <td className="px-2 py-1 text-center tabular-nums text-muted-foreground">
+                          {sr.code}
+                        </td>
+                        <td className="px-3 py-1 text-start" dir="auto">
+                          {infoByCode.get(sr.code)?.product || "—"}
+                        </td>
+                        {columns.map((col) => {
+                          const v = sr.bySupplier.get(col.id) ?? 0;
+                          return (
+                            <td
+                              key={col.id}
+                              className="px-2 py-1 text-center tabular-nums"
+                            >
+                              {v ? qtyFmt(v) : ""}
+                            </td>
+                          );
+                        })}
+                        <td className="px-2 py-1 text-center font-semibold tabular-nums">
+                          {qtyFmt(sr.qty)}
+                        </td>
+                        <td className="px-2 py-1 text-center tabular-nums">
+                          {money(sr.price)}
+                        </td>
+                        <td className="whitespace-nowrap px-2 py-1 text-center font-semibold tabular-nums">
+                          {money(sr.value)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                {!hamouda &&
+                  selected.map((code) => {
+                    const info = infoByCode.get(code);
+                    const qty = qtyOf(code);
+                    const priceStr = priceOverride[code];
+                    const off = isIgnored(code);
+                    return (
+                      <tr
+                        key={code}
+                        className={cn(
+                          "bg-card even:bg-muted/30",
+                          off &&
+                            "text-muted-foreground line-through opacity-60",
+                        )}
+                        title={
+                          off
+                            ? "مستبعد (Ignore) — لا يدخل في الإجمالي"
+                            : undefined
+                        }
+                      >
+                        <td className="px-2 py-1 text-center tabular-nums text-muted-foreground">
+                          {code}
+                        </td>
+                        <td className="px-3 py-1 text-start" dir="auto">
+                          {info?.product || "—"}
+                        </td>
+                        {columns.map((col) => (
+                          <td key={col.id} className="p-0 align-middle">
+                            <input
+                              value={cellValue(code, col.id)}
+                              inputMode="numeric"
+                              onChange={(e) =>
+                                setCell(code, col.id, e.target.value)
+                              }
+                              className="h-8 w-full min-w-[4rem] border-0 bg-transparent px-2 text-center text-sm tabular-nums outline-none focus:bg-primary/5 focus:ring-2 focus:ring-inset focus:ring-ring"
+                            />
+                          </td>
+                        ))}
+                        <td className="px-2 py-1 text-center font-semibold tabular-nums">
+                          {qtyFmt(qty)}
+                        </td>
+                        <td className="p-0 align-middle">
                           <input
-                            value={cellValue(code, col.id)}
-                            inputMode="numeric"
-                            onChange={(e) =>
-                              setCell(code, col.id, e.target.value)
+                            value={
+                              priceStr !== undefined
+                                ? priceStr
+                                : info
+                                  ? String(Number(priceOf(code).toFixed(2)))
+                                  : ""
                             }
+                            inputMode="decimal"
+                            onChange={(e) =>
+                              setPriceOverride((prev) => ({
+                                ...prev,
+                                [code]: e.target.value,
+                              }))
+                            }
+                            title="سعر الصيدلي بدون الضريبة — متوسط أسعار الفواتير (كل فاتورة بسعرها). التعديل يحسب الكمية × السعر"
                             className="h-8 w-full min-w-[4rem] border-0 bg-transparent px-2 text-center text-sm tabular-nums outline-none focus:bg-primary/5 focus:ring-2 focus:ring-inset focus:ring-ring"
                           />
                         </td>
-                      ))}
-                      <td className="px-2 py-1 text-center font-semibold tabular-nums">
-                        {qtyFmt(qty)}
-                      </td>
-                      <td className="p-0 align-middle">
-                        <input
-                          value={
-                            priceStr !== undefined
-                              ? priceStr
-                              : info
-                                ? String(Number(priceOf(code).toFixed(2)))
-                                : ""
-                          }
-                          inputMode="decimal"
-                          onChange={(e) =>
-                            setPriceOverride((prev) => ({
-                              ...prev,
-                              [code]: e.target.value,
-                            }))
-                          }
-                          title="سعر الصيدلي بدون الضريبة — متوسط أسعار الفواتير (كل فاتورة بسعرها). التعديل يحسب الكمية × السعر"
-                          className="h-8 w-full min-w-[4rem] border-0 bg-transparent px-2 text-center text-sm tabular-nums outline-none focus:bg-primary/5 focus:ring-2 focus:ring-inset focus:ring-ring"
-                        />
-                      </td>
-                      <td className="whitespace-nowrap px-2 py-1 text-center font-semibold tabular-nums">
-                        {money(valueOf(code))}
-                      </td>
-                    </tr>
-                  );
-                })}
+                        <td className="whitespace-nowrap px-2 py-1 text-center font-semibold tabular-nums">
+                          {money(valueOf(code))}
+                        </td>
+                      </tr>
+                    );
+                  })}
               </tbody>
               <tfoot className="sticky bottom-0 z-10">
                 <tr className="bg-muted font-semibold">
@@ -794,7 +1008,7 @@ export function YasmenSheet({ yasmen }: { yasmen: Yasmen }) {
                     اجمالي قيمة المسحوبات من الاصناف
                   </td>
                   <td className="whitespace-nowrap px-2 py-2 text-center tabular-nums text-primary">
-                    {money(grandTotal)}
+                    {money(hamouda ? splitTotal : grandTotal)}
                   </td>
                 </tr>
               </tfoot>
